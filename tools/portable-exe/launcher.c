@@ -32,6 +32,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +42,7 @@
 #define FOOTER_SIZE 24
 #define RUN_PREFIX L"SASAMI2k-run-"
 #define PLAYER_EXE L"sasami2k.exe"
+#define LOCAL_RUN_DIR L".SASAMI2k-run"
 
 typedef struct {
     const wchar_t *live;     /* file beside the launcher and in the run folder */
@@ -164,6 +166,33 @@ static void sweep_stale_runs(const wchar_t *tempDir)
     FindClose(f);
 }
 
+static void err_text(DWORD code, wchar_t *buf, DWORD cap)
+{
+    buf[0] = 0;
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, buf, cap, NULL);
+    for (size_t n = wcslen(buf); n && (buf[n - 1] == L'\r' || buf[n - 1] == L'\n' || buf[n - 1] == L'.'); --n)
+        buf[n - 1] = 0;
+}
+
+/* Create <base>\SASAMI2k-run-<pid>-<tick>-<n> (and <base> itself if missing) into g_runDir. */
+static int make_run_dir(const wchar_t *base, DWORD *err)
+{
+    if (!CreateDirectoryW(base, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        int rc = SHCreateDirectoryExW(NULL, base, NULL);
+        if (rc != ERROR_SUCCESS && rc != ERROR_ALREADY_EXISTS) { *err = (DWORD)rc; return 0; }
+    }
+    sweep_stale_runs(base);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        _snwprintf(g_runDir, MAX_PATH * 2 - 1, L"%s\\" RUN_PREFIX L"%lu-%lu-%d", base,
+                   GetCurrentProcessId(), GetTickCount(), attempt);
+        g_runDir[MAX_PATH * 2 - 1] = 0;
+        if (CreateDirectoryW(g_runDir, NULL)) return 1;
+        *err = GetLastError();
+        if (*err != ERROR_ALREADY_EXISTS) return 0;
+    }
+    return 0;
+}
+
 static int extract_payload(void)
 {
     BYTE *self = NULL;
@@ -277,6 +306,40 @@ static void append_arg(wchar_t *cmd, size_t cap, const wchar_t *arg)
     cmd[n] = 0;
 }
 
+/* The player's idle window is a small captionless popup that is easy to lose behind other
+   windows. Once it exists, hand it the foreground this launcher received from Explorer. */
+typedef struct { DWORD pid; HWND found; } FindWin;
+
+static BOOL CALLBACK find_player_window(HWND h, LPARAM lp)
+{
+    FindWin *fw = (FindWin *)lp;
+    DWORD pid = 0;
+    RECT r;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == fw->pid && IsWindowVisible(h) && GetWindowRect(h, &r) &&
+        r.right - r.left > 16 && r.bottom - r.top > 16) {
+        fw->found = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void bring_to_front(HANDLE proc, DWORD pid)
+{
+    WaitForInputIdle(proc, 10000);
+    for (int i = 0; i < 50; ++i) {               /* up to ~10 s for the form to appear */
+        FindWin fw = { pid, NULL };
+        EnumWindows(find_player_window, (LPARAM)&fw);
+        if (fw.found) {
+            if (IsIconic(fw.found)) ShowWindow(fw.found, SW_RESTORE);
+            SetForegroundWindow(fw.found);
+            BringWindowToTop(fw.found);
+            return;
+        }
+        if (WaitForSingleObject(proc, 200) != WAIT_TIMEOUT) return;
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdLine, int show)
 {
     (void)inst; (void)prev; (void)cmdLine; (void)show;
@@ -302,15 +365,28 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdLine, int show)
         CloseHandle(h);
     }
 
-    /* Private run folder. */
-    wchar_t tempDir[MAX_PATH * 2];
+    /* Private run folder: %TEMP% first, then a hidden folder beside the executable. */
+    wchar_t tempDir[MAX_PATH * 2], localDir[MAX_PATH * 2];
     DWORD tl = GetTempPathW(MAX_PATH * 2, tempDir);
-    if (!tl || tl >= MAX_PATH * 2) { fail(L"Cannot locate the temporary folder."); return 1; }
-    if (tempDir[tl - 1] == L'\\') tempDir[tl - 1] = 0;
-    sweep_stale_runs(tempDir);
-    _snwprintf(g_runDir, MAX_PATH * 2 - 1, L"%s\\" RUN_PREFIX L"%lu-%lu", tempDir,
-               GetCurrentProcessId(), GetTickCount());
-    if (!CreateDirectoryW(g_runDir, NULL)) { fail(L"Cannot create %s.", g_runDir); return 1; }
+    if (!tl || tl >= MAX_PATH * 2) tempDir[0] = 0;
+    else if (tempDir[tl - 1] == L'\\') tempDir[tl - 1] = 0;
+    path_join(localDir, MAX_PATH * 2, g_homeDir, LOCAL_RUN_DIR);
+    const wchar_t *bases[2] = { tempDir, localDir };
+    DWORD errs[2] = { ERROR_PATH_NOT_FOUND, 0 };
+    int made = 0;
+    for (int b = 0; b < 2 && !made; ++b) {
+        if (!bases[b][0]) continue;
+        made = make_run_dir(bases[b], &errs[b]);
+        if (made && b == 1) SetFileAttributesW(localDir, FILE_ATTRIBUTE_HIDDEN);
+    }
+    if (!made) {
+        wchar_t e0[256], e1[256];
+        err_text(errs[0], e0, 256);
+        err_text(errs[1], e1, 256);
+        fail(L"Cannot create a working folder for the player.\n\n%s\\" RUN_PREFIX L"...\n  error %lu: %s\n\n%s\\" RUN_PREFIX L"...\n  error %lu: %s",
+             tempDir, errs[0], e0, localDir, errs[1], e1);
+        return 1;
+    }
 
     wchar_t lockPath[MAX_PATH * 2];
     path_join(lockPath, MAX_PATH * 2, g_runDir, L".lock");
@@ -376,8 +452,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdLine, int show)
         goto cleanup;
     }
     if (job) AssignProcessToJobObject(job, pi.hProcess);
+    AllowSetForegroundWindow(pi.dwProcessId);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
+    bring_to_front(pi.hProcess, pi.dwProcessId);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);

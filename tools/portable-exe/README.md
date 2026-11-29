@@ -23,7 +23,7 @@ Nothing else is created next to it.
 
 ## How it works
 
-The exe is a small native launcher (`launcher.c`, 27 KB, no .NET or PowerShell)
+The exe is a small native launcher (`launcher.c`, ~120 KB with MSVC's static CRT, no .NET or PowerShell)
 with the `app\` tree appended:
 
 ```
@@ -33,11 +33,16 @@ payload record = u16 name length | UTF-8 name | u32 size | bytes   (name length 
 
 Each launch:
 
-1. unpacks the payload into a fresh `%TEMP%\SASAMI2k-run-<pid>-<tick>\`, which holds program
-   files only. The folders of earlier crashed runs are swept on the next start.
+1. unpacks the payload into a fresh `%TEMP%\SASAMI2k-run-<pid>-<tick>-<n>\`, which holds program
+   files only. If `%TEMP%` cannot be used (seen with ESET blocking an unknown exe in some
+   folders from writing there), it uses a hidden `.SASAMI2k-run\` folder beside the exe
+   instead, and an error dialog names the Windows error code for both locations if neither works.
+   The folders of earlier crashed runs are swept on the next start.
 2. copies the three state files and `Plugins\` from beside the exe into it.
 3. starts `sasami2k.exe` there inside a job object, passing the arguments through. Relative file
    paths are made absolute, and 8.3 paths are used so a non-ASCII user name doesn't break the ANSI player.
+   Once the player's window appears, the launcher hands it the foreground, because the idle
+   no-file window is a small captionless popup that otherwise ends up behind other windows.
 4. waits until the player **and anything it started** (the Translator) have exited.
 5. copies back any state file that changed, then deletes the run folder.
 
@@ -65,8 +70,16 @@ drawn. A player patch that creates it by CLSID instead would close this gap.
 
 ## Build steps
 
-Requirements: Python 3 on `PATH`. Also needed, only to recompile the launcher:
-mingw-w64 (`i686-w64-mingw32-gcc`, `i686-w64-mingw32-windres`).
+Requirements: Python 3 on `PATH`. To recompile the launcher you also need either
+mingw-w64 (`i686-w64-mingw32-gcc`, `i686-w64-mingw32-windres`; `build.cmd stub`) or
+Visual Studio's x86 tools:
+
+    vcvarsall.bat x86
+    rc /fo launcher.res launcher.rc
+    cl /nologo /std:c11 /O2 /W4 /MT /DUNICODE /D_UNICODE launcher.c launcher.res ^
+       /Fe:SASAMI2k-launcher.exe /link /SUBSYSTEM:WINDOWS /MACHINE:X86 shell32.lib user32.lib ole32.lib
+
+The checked-in stub was built with the MSVC command.
 
 ```
 tools\portable-exe\build.cmd          rem pack app\ with the checked-in launcher stub
@@ -77,7 +90,7 @@ The output is `build\portable-exe\SASAMI2k-portable.exe`. The build re-reads the
 checks every payload file against `app\`:
 
 ```
-packed 29 files (1,579,169 bytes) + stub (27,136 bytes) -> ...\SASAMI2k-portable.exe
+packed 29 files (1,579,169 bytes) + stub (123,392 bytes) -> ...\SASAMI2k-portable.exe
 verify: 29/29 payload files byte-identical to app (+ manifest)
 ```
 
@@ -111,3 +124,9 @@ All SASAMI2k registrations were removed from HKCU before the test (none existed 
 * HKCU before/after diff: no CLSID, InprocServer32 or Wow6432Node keys added. Windows
   itself adds its usual per-app records (audio volume PropertyStore, the ActiveMovie
   filter cache, Explorer/UserAssist). The player does not write them.
+
+## SmartScreen
+
+The exe is unsigned, so Windows SmartScreen shows "Windows protected your PC" the first
+time each new build is opened from Explorer. Nothing starts until **More info > Run
+anyway** is clicked. Code-signing the exe is the only way to remove the prompt.
