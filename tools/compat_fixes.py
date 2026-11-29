@@ -22,6 +22,13 @@ not exist (or was never exercised) in 2001.
                 "Unexpected Error (Access violation at address 0047D540 ... Read
                 of address 00000000)" seen for every audio-only file. The gate
                 skips the block when the interface is absent.
+             c) the "Nuclei's Video for Audio" lookup at 0x0047d429 creates the
+                filter directly by CLSID. The player found it by friendly name
+                through the System Device Enumerator, which only sees filters
+                registered in the registry's filter categories, so a portable
+                (registration-free) install never found it and audio-only files
+                played without Sasami's visuals. If the direct creation fails,
+                the stub falls back to the original lookup by name.
 
 Usage:
     python tools/compat_fixes.py images <src-dir> <dst-dir>
@@ -50,6 +57,23 @@ GATE_CONTINUE_VA = 0x47D500                          # block body (after the two
 GATE_NOVIDEO_VA = 0x47D4DB                           # the branch taken when the block is skipped
 CAVE_RVA = 0x97F00                                   # zero padding at the end of CODE
 CAVE_SIZE = 32
+
+# --- direct creation of the Video-for-Audio filter ---------------------------
+# 0x47d429 is "call 0x484e5c" (FindUnknownFilter: eax=self, edx=category,
+# ecx="Nuclei's Video for Audio", [esp+4]=&self.field_0xA58). The call is
+# redirected to a stub after the gate stub that CoCreateInstance()s the filter
+# by CLSID straight into that field and returns True; on failure it restores the
+# registers and tail-jumps to the original lookup.
+V4A_CALL_VA = 0x47D429
+V4A_CALL_TARGET_VA = 0x484E5C                        # original FindUnknownFilter
+V4A_NAME_VA = 0x480044                               # "Nuclei's Video for Audio"
+V4A_CAVE_RVA = 0x97F20                               # right after the gate stub
+V4A_CAVE_SIZE = 0x50                                 # stub + CLSID, must be zero
+V4A_CLSID_RVA = 0x97F60
+V4A_CLSID = '{FD501041-8EBE-11DE-8183-00AA00577DA1}'  # Sasamiv4a.ax factory template
+INTF_CLEAR_VA = 0x405C1C                             # System._IntfClear
+IID_IBASEFILTER_VA = 0x498AF4                        # {56A86895-0AD4-11CE-B03A-0020AF0BA770}
+IAT_COCREATEINSTANCE_VA = 0x49B854                   # ole32!CoCreateInstance
 
 
 
@@ -215,6 +239,63 @@ def apply_video_gate(pe, data):
     return cave_va, new_vsize
 
 
+def _guid_bytes_le(text):
+    import uuid                                     # noqa: PLC0415
+    return uuid.UUID(text).bytes_le
+
+
+def apply_v4a_direct(pe, data):
+    """Create the Video-for-Audio filter by CLSID instead of by friendly name.
+
+    The original lookup enumerates CLSID_LegacyAmFilterCategory, which only lists
+    filters registered in the registry. A registration-free install never finds
+    "Nuclei's Video for Audio", so the visuals for audio-only files disappear.
+    The stub keeps FindUnknownFilter's register convention (eax, edx, ecx, one
+    stack argument popped by the callee) and returns True after a successful
+    CoCreateInstance; otherwise it falls through to the original routine.
+    """
+    call_off = pe.get_offset_from_rva(V4A_CALL_VA - IMAGE_BASE)
+    cave_va = IMAGE_BASE + V4A_CAVE_RVA
+    clsid_va = IMAGE_BASE + V4A_CLSID_RVA
+    cave_off = pe.get_offset_from_rva(V4A_CAVE_RVA)
+
+    expected = b'\xe8' + _rel32(V4A_CALL_VA + 5, V4A_CALL_TARGET_VA)
+    if bytes(data[call_off:call_off + 5]) != expected:
+        raise SystemExit('unexpected bytes at VA 0x%x: %s (input already patched?)'
+                         % (V4A_CALL_VA, bytes(data[call_off:call_off + 5]).hex(' ')))
+    if bytes(data[call_off - 8:call_off - 3]) != b'\xb9' + struct.pack('<I', V4A_NAME_VA):
+        raise SystemExit('call at VA 0x%x is not the Video-for-Audio lookup' % V4A_CALL_VA)
+    iid_off = pe.get_offset_from_rva(IID_IBASEFILTER_VA - IMAGE_BASE)
+    if bytes(data[iid_off:iid_off + 16]) != _guid_bytes_le('{56A86895-0AD4-11CE-B03A-0020AF0BA770}'):
+        raise SystemExit('IID_IBaseFilter not found at VA 0x%x' % IID_IBASEFILTER_VA)
+    if set(data[cave_off:cave_off + V4A_CAVE_SIZE]) != {0}:
+        raise SystemExit('code cave at VA 0x%x is not empty' % cave_va)
+
+    stub = bytearray()
+    stub += bytes.fromhex('55 8b ec')                         # push ebp; mov ebp,esp
+    stub += bytes.fromhex('50 52 51')                         # save eax, edx, ecx
+    stub += bytes.fromhex('8b 45 08')                         # mov eax,[ebp+8]  (&field)
+    stub += b'\xe8' + _rel32(cave_va + len(stub) + 5, INTF_CLEAR_VA)   # _IntfClear
+    stub += bytes.fromhex('ff 75 08')                         # push [ebp+8]     ppv
+    stub += b'\x68' + struct.pack('<I', IID_IBASEFILTER_VA)   # push &IID_IBaseFilter
+    stub += bytes.fromhex('6a 01 6a 00')                      # CLSCTX_INPROC_SERVER, NULL
+    stub += b'\x68' + struct.pack('<I', clsid_va)             # push &CLSID_V4A
+    stub += b'\xff\x15' + struct.pack('<I', IAT_COCREATEINSTANCE_VA)
+    stub += bytes.fromhex('85 c0')                            # test eax,eax
+    stub += bytes.fromhex('59 5a 58 5d')                      # restore ecx, edx, eax, ebp
+    stub += bytes.fromhex('75 05')                            # jnz .fallback
+    stub += bytes.fromhex('b0 01 c2 04 00')                   # mov al,1; ret 4
+    stub += b'\xe9' + _rel32(cave_va + len(stub) + 5, V4A_CALL_TARGET_VA)  # .fallback
+    if cave_va + len(stub) > clsid_va:
+        raise SystemExit('Video-for-Audio stub overlaps its CLSID')
+
+    data[cave_off:cave_off + len(stub)] = stub
+    clsid_off = pe.get_offset_from_rva(V4A_CLSID_RVA)
+    data[clsid_off:clsid_off + 16] = _guid_bytes_le(V4A_CLSID)
+    data[call_off:call_off + 5] = b'\xe8' + _rel32(V4A_CALL_VA + 5, cave_va)
+    return cave_va, len(stub)
+
+
 def fix_exe(src, dst):
     import pefile                                   # noqa: PLC0415
 
@@ -230,6 +311,7 @@ def fix_exe(src, dst):
 
     data[off:off + len(THUNK_REPLACEMENT)] = THUNK_REPLACEMENT
     cave_va, new_vsize = apply_video_gate(pe, data)
+    v4a_va, v4a_len = apply_v4a_direct(pe, data)
     with open(dst, 'wb') as fh:
         fh.write(bytes(data))
 
@@ -241,6 +323,11 @@ def fix_exe(src, dst):
     print('  gate VA 0x%08x -> stub VA 0x%08x (CODE VirtualSize now 0x%x)'
           % (GATE_VA, cave_va, new_vsize))
     print('  skips to VA 0x%08x when this+0x0A58 is NULL' % GATE_NOVIDEO_VA)
+    print('created the Video-for-Audio filter by CLSID')
+    print('  call VA 0x%08x -> stub VA 0x%08x (%d bytes), CLSID %s at VA 0x%08x'
+          % (V4A_CALL_VA, v4a_va, v4a_len, V4A_CLSID, IMAGE_BASE + V4A_CLSID_RVA))
+    print('  falls back to the lookup by name (VA 0x%08x) if creation fails'
+          % V4A_CALL_TARGET_VA)
     print('  written: %s' % dst)
 
 

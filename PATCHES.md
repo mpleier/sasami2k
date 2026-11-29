@@ -217,6 +217,79 @@ with no dialog, and an MPEG-1/MP2 `.mpg` still builds its graph and renders
 
 ---
 
+## Fix 5 - create the Video-for-Audio filter by CLSID (`call` at `0x0047d429`)
+
+**Symptom:** in a portable (registration-free) install, audio-only files play,
+but without the visuals Sasami draws for them. The `this+0x0A58` field that
+fix 4 tests stays NULL.
+
+**Cause:** that field holds the *Nuclei's Video for Audio* filter
+(`Sasamiv4a.ax`). The player does not create it by CLSID. It calls its
+`FindUnknownFilter` routine (`0x00484e5c`), which walks
+`CLSID_LegacyAmFilterCategory` through the System Device Enumerator and matches
+the friendly name:
+
+```
+0x0047d41a  push eax                  ; &this.field_0xA58 (lea'd just before)
+0x0047d41b  mov  edx,[0x499144]       ; -> CLSID_LegacyAmFilterCategory
+0x0047d421  mov  ecx,0x480044         ; "Nuclei's Video for Audio"
+0x0047d426  mov  eax,[ebp-8]
+0x0047d429  call 0x00484e5c           ; FindUnknownFilter
+```
+
+That enumeration reads the category's `Instance` keys from the registry. An
+activation-context manifest makes `CoCreateInstance` work without registration,
+but it does not add entries to a filter category, so the lookup never finds the
+filter. It still returns success with the field left NULL. This is also why the
+block fix 4 guards dereferenced NULL on audio-only files.
+
+**Fix:** redirect the call to a 55-byte stub in the CODE padding right after
+fix 4's stub (`0x497f20`). The 16-byte CLSID
+`{FD501041-8EBE-11DE-8183-00AA00577DA1}` sits at `0x497f60`; it is read from
+`Sasamiv4a.ax`'s factory template, next to the same friendly name. The stub
+keeps `FindUnknownFilter`'s Delphi register convention: `eax`, `edx` and `ecx`
+in registers, plus one stack argument that the callee pops.
+
+```
+push ebp / mov ebp,esp
+push eax / push edx / push ecx   ; keep the original arguments
+mov  eax,[ebp+8]
+call 0x00405c1c                  ; _IntfClear(field), as the original does
+push [ebp+8]                     ; ppv = &this.field_0xA58
+push 0x498af4                    ; &IID_IBaseFilter
+push 1 / push 0                  ; CLSCTX_INPROC_SERVER, no aggregation
+push 0x497f60                    ; &CLSID_V4A
+call [0x49b854]                  ; ole32!CoCreateInstance
+test eax,eax
+pop ecx / pop edx / pop eax / pop ebp
+jnz  .fallback
+mov  al,1
+ret  4                           ; True, filter in the field
+.fallback:
+jmp  0x00484e5c                  ; original lookup by name, same stack and registers
+```
+
+The filter is created exactly as the enumerator's moniker would have created
+it, and the caller adds it to the graph as before. If creation fails, because
+the module is missing or neither registered nor in the manifest, the original
+routine runs unchanged. Fix 4 stays in place as the guard for a NULL field.
+
+The CODE `VirtualSize` was already raised to `0x97000` by fix 4, so the new
+bytes are mapped.
+
+**Verified** on Windows with no Sasami registrations (portable build): audio-only
+`.wav` and `.mp3` open with no dialog, `Sasamiv4a.ax` is loaded and the window
+switches to its 320x180 canvas; `.mpg` and `.avi` play as before and V4A is not
+loaded for them.
+
+The canvas is black by design. Sasamiv4a's `FillBuffer` only fills each frame
+with black (YUY2 `0x80108010`, or zero for RGB). Visuals are drawn on it by
+Sonique visualization plugins (`Plugins\*.svp`, loaded through `QueryModule`,
+waveform data only), which the payload does not ship. Before this fix the
+player showed its static logo only because the canvas was missing.
+
+---
+
 ## What was *not* changed
 
 * No other code, import, string, resource, or section was touched.
