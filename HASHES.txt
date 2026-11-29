@@ -49,6 +49,13 @@ a50345afedfbe88e9185ca99791ef907fdc93e4f40427934507ce6ae52be0c40       614  Stat
 bac9396fa4b39fd1cbaf8e74efa60a0ba8e2c4b184281dcfb64e5ecaf1e2f2af      9082  tools/lav-audio.ps1
 7a3e89d3422f6259dbfff40f1fbf528e77c82afea8a43e6f365d6ee554c6fc7e      8512  tools/make-singlefile.ps1
 26ac9b02aa512fad5e1412491dd0621c5cdc2e4101eaa6c71618e52d52b505d9      4749  tools/manifest.py
+dc4e630503ceff04ecca77054a5550e5952946cf2a05050d8dfcfa2dfb9017f4      1051  tools/portable-exe/build.cmd
+36f35330074c010315061f58bc4bb7cd6a397ad620c6a6bbc48f00583fd67520     15760  tools/portable-exe/launcher.c
+1a75247367276620453b769bfb0212b48941fcd3d208996f79bacc5fc61b1e29       493  tools/portable-exe/launcher.rc
+acd974b50961c06110e6ce673b866333793c051b5c938d021f291e6dad9415bc      6814  tools/portable-exe/pack.py
+5bca246442bcbf3f9faf8b43e29b845161d8b809a03a35a5466895710b95ca94      5331  tools/portable-exe/README.md
+6880be283af53a98b9ad17f9f4e8054e42e43f1bc8879505e1357fe8425b78bd     27136  tools/portable-exe/SASAMI2k-launcher.exe
+fd05d4ae19a1454f21d663e5a17ff72a3baaa2bb6ea5c50c3a809ddee18a70e4      2238  tools/portable-exe/sasami2k.ico
 afd932d1c0a5bc5d100b277c9d2ebc82ee2b131c68a2bf0649af6d1470af4986     26418  tools/portable.ps1
 0ba708f785dec1fe96f770c61182348d7d100a6f5e19a1b128a92305b9e34ebc      9078  tools/singlefile/Bootstrapper.cs
 8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643     18092  tools/upx/COPYING.txt
